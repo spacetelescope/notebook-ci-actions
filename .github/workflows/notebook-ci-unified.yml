@@ -149,6 +149,10 @@ on:
         required: false
         type: boolean
         default: false
+      jdaviz-skip-display:
+        type: boolean
+        required: false
+        default: true
 
     secrets:
       A11Y_TOKEN:
@@ -164,7 +168,9 @@ env:
   CRDS_SERVER_URL: ${{ inputs.crds-server-url }}
   CRDS_CONTEXT: ${{ inputs.crds-context }}
   CRDS_PATH: ${{ inputs.crds-path }}
-
+  JDAVIZ_SKIP_DISPLAY: ${{ inputs.jdaviz-skip-display }}
+  # For future-proofing, override can be set in the caller to 'false'
+  
 jobs:
   # Change Detection and Matrix Setup
   setup-matrix:
