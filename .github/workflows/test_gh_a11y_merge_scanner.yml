@@ -5,7 +5,7 @@ on:
     inputs:
       repository:
         description: 'Repository to check for changed files'
-        required: true
+        required: false
         default: 'notebook-ci-testing'
 jobs:
   list-files:
