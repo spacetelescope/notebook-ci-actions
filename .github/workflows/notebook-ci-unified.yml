@@ -164,6 +164,7 @@ env:
   CRDS_SERVER_URL: ${{ inputs.crds-server-url }}
   CRDS_CONTEXT: ${{ inputs.crds-context }}
   CRDS_PATH: ${{ inputs.crds-path }}
+  JDAVIZ_SKIP_DISPLAY: "true" # jdaviz skips show()/sidecar so nbval doesn't hang (jdaviz#4294)
 
 jobs:
   # Change Detection and Matrix Setup
