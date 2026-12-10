@@ -2578,57 +2578,38 @@ jobs:
       - name: Get changed files
         id: changed-files
         uses: tj-actions/changed-files@v47.0.6
-      - name: Find added or modified HTML files
+      - name: Find added or modified HTML pages
         id: make-html-list
+        env:
+          CHANGED_FILES: ${{ steps.changed-files.outputs.added_files }} ${{ steps.changed-files.outputs.modified_files }}
+          PAGES_REPOSITORY: ${{ github.event.repository.name }}
         run: |
-          # combine added and modified files into a single list
-          CHANGED_FILES="${{ steps.changed-files.outputs.added_files }} ${{ steps.changed-files.outputs.modified_files }}"
-          echo "All new or changed files: $CHANGED_FILES"
-          # filter for .html files
-          HTML_FILES=$(echo "$CHANGED_FILES" | tr ' ' '\n' | grep '\.html$' || true)
-          
-          # Define your text string and source environment variable
-          ADD_TEXT="https://spacetelescope.github.io/${{ github.event.repository.name }}/"
-          echo "Base URL for HTML files: $ADD_TEXT"
-          TARGET_VAR="$HTML_FILES"
+          python3 - <<'PYTHON'
+          import os
+          import re
+          from pathlib import Path, PurePosixPath
+          from urllib.parse import quote
 
-          # Initialize an empty variable to hold the new list
-          NEW_LIST=""
-
-          # Read the environment variable line by line
-          while IFS= read -r line; do
-              # Skip empty lines
-              [[ -z "$line" ]] && continue
-
-              # Process the line
-              processed_line="${ADD_TEXT}${line}"
-
-              # Append the processed line with a newline character
-              if [[ -z "$NEW_LIST" ]]; then
-                  NEW_LIST="$processed_line"
-              else
-                  NEW_LIST="${NEW_LIST}"$'\n'"$processed_line"
-              fi
-          done <<< "$TARGET_VAR"
-          
-          # Trim the list down to the last 5 entries (for testing purposes)
-          # NEW_LIST=$(echo "$NEW_LIST" | tail -n 5)
-          
-          # Check if the list is empty and provide a warning if so
-          if [ -z "$NEW_LIST" ]; then
-            echo "WARNING: No new or updated HTML files found. The accessibility scanner will not run."
-          else
-            echo "The following HTML files will be scanned:"
-            echo "$NEW_LIST"
-          fi
-          
-          # Export the result to a new environment variable
-          export HTML_FILES="$NEW_LIST"
-          
-          # Output the new environment variable for use in subsequent steps
-          echo "html_files<<EOF" >> $GITHUB_OUTPUT
-          echo "$HTML_FILES" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          base = "https://spacetelescope.github.io/" + os.environ["PAGES_REPOSITORY"] + "/"
+          urls = []
+          assets = {"_static", "_sources", "_downloads", "_images"}
+          for path in sorted(set(os.environ["CHANGED_FILES"].split())):
+              parts = PurePosixPath(path)
+              if parts.suffix != ".html" or assets.intersection(parts.parts):
+                  continue
+              page = Path(path)
+              if not page.is_file():
+                  continue
+              # Jupyter Book can emit a root meta-refresh stub instead of a page.
+              if path == "index.html":
+                  with page.open(encoding="utf-8", errors="replace") as source:
+                      if re.search(r"""<meta\s+[^>]*http-equiv\s*=\s*['"]?refresh\b""", source.read(4096), re.I):
+                          continue
+              urls.append(base + quote(path, safe="/"))
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              print("html_files<<EOF", *urls, "EOF", sep="\n", file=output)
+          print(f"{len(urls)} reader-facing HTML pages selected for scanning.")
+          PYTHON
       - name: Generate cache key
         if: ${{ steps.make-html-list.outputs.html_files != '' }}
         id: generate_cache_key
@@ -2640,7 +2621,7 @@ jobs:
         id: issue-count-prescan
         run: |
           # Fetch open issues with the label and get the count using jq length
-          COUNT=$(gh issue list --repo "${{ github.repository }}" --label "$TARGET_LABEL" --state open --json number | jq '. | length')
+          COUNT=$(gh api --paginate --slurp "repos/${{ github.repository }}/issues?state=open&labels=$TARGET_LABEL&per_page=100" | jq '[.[][] | select(has("pull_request") | not)] | length')
           if [ "$COUNT" -eq 1 ]; then
             PLURAL=""
           else
@@ -2659,11 +2640,13 @@ jobs:
           token: ${{ secrets.A11Y_TOKEN }}
           cache_key: ${{ steps.generate_cache_key.outputs.cache_key }}
           dry_run: false
+          # Report findings without handing each one to a coding agent.
+          skip_copilot_assignment: true
       - name: Count open issues (post-scan) and compute difference from pre-scan value
         id: issue-count-postscan
         run: |
           # Fetch open issues with the label and get the count using jq length
-          COUNT=$(gh issue list --repo "${{ github.repository }}" --label "$TARGET_LABEL" --state open --json number | jq '. | length')
+          COUNT=$(gh api --paginate --slurp "repos/${{ github.repository }}/issues?state=open&labels=$TARGET_LABEL&per_page=100" | jq '[.[][] | select(has("pull_request") | not)] | length')
           if [ "$COUNT" -eq 1 ]; then
             PLURAL=""
           else
