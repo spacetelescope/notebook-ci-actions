@@ -895,16 +895,24 @@ jobs:
           
       - name: Check if notebook is deprecated
         id: deprecation-check
+        env:
+          NOTEBOOK_PATH: ${{ matrix.notebook }}
         run: |
-          notebook="${{ matrix.notebook }}"
-          
-          # Check for deprecation markers in notebook
-          if grep -q "DEPRECATED\|deprecated\|DEPRECATION" "$notebook"; then
-            echo "⚠️ Notebook marked as deprecated: $notebook"
-            echo "deprecated=true" >> $GITHUB_OUTPUT
-          else
-            echo "deprecated=false" >> $GITHUB_OUTPUT
-          fi
+          # Match setup-matrix and the manual deprecation workflow: only
+          # notebook-level metadata marks the whole notebook as deprecated.
+          python3 - <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+
+          notebook = Path(os.environ["NOTEBOOK_PATH"])
+          with notebook.open(encoding="utf-8") as source:
+              deprecated = "deprecated" in json.load(source).get("metadata", {})
+          if deprecated:
+              print(f"Notebook marked as deprecated: {notebook}")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              print(f"deprecated={str(deprecated).lower()}", file=output)
+          PYTHON
 
       - name: Set up Python environment with micromamba
         uses: mamba-org/setup-micromamba@v3
