@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the actual docs shell steps without deploying (requires PyYAML)."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -11,8 +12,12 @@ import yaml
 
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/notebook-ci-unified.yml"
-JOB = yaml.safe_load(WORKFLOW.read_text())["jobs"]["build-documentation"]
-STEPS = {step.get("name"): step for step in JOB["steps"]}
+JOBS = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+STEPS = {step.get("name"): step for step in JOBS["build-documentation"]["steps"]}
+DEPRECATION_CHECK = next(
+    step["run"] for step in JOBS["process-notebooks"]["steps"]
+    if step.get("id") == "deprecation-check"
+)
 
 
 class DocsPublishGuards(unittest.TestCase):
@@ -76,6 +81,35 @@ parts:
         self.write("_build/html/notes/demo.html", "Deprecated notebook HTML")
         result = self.run_step(step)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+    def check_deprecation(self, notebook):
+        source = self.write("notes/with space.ipynb", json.dumps(notebook))
+        output = self.write("github-output", "")
+        env = {**self.env, "NOTEBOOK_PATH": str(source), "GITHUB_OUTPUT": str(output)}
+        result = subprocess.run(
+            ["bash", "-e", "-c", DEPRECATION_CHECK], env=env, cwd=self.root,
+            text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return output.read_text()
+
+    def test_content_and_cell_tags_do_not_deprecate_notebook(self):
+        notebook = {
+            "cells": [
+                {"cell_type": "code", "source": ["# This API is deprecated"]},
+                {"cell_type": "markdown", "source": ["# DEPRECATION notes"],
+                 "metadata": {"tags": ["deprecated"]}},
+            ],
+            "metadata": {},
+        }
+        self.assertEqual(self.check_deprecation(notebook), "deprecated=false\n")
+
+    def test_legacy_date_and_structured_metadata_deprecate_notebook(self):
+        for value in ("2026-12-31", {"status": "deprecated", "date": "2026-12-31"}):
+            with self.subTest(value=value):
+                notebook = {"cells": [], "metadata": {"deprecated": value}}
+                self.assertEqual(self.check_deprecation(notebook), "deprecated=true\n")
 
 
 if __name__ == "__main__":
