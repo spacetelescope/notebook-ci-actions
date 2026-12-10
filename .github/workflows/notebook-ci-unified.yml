@@ -1477,8 +1477,12 @@ jobs:
   build-documentation:
     needs: [setup-matrix, process-notebooks, store-non-notebook-files]
     if: |
-      always() && 
+      !cancelled() &&
       inputs.enable-html-build == true &&
+      needs.setup-matrix.result == 'success' &&
+      contains(fromJSON('["success", "skipped"]'), needs.store-non-notebook-files.result) &&
+      (contains(fromJSON('["success", "skipped"]'), needs.process-notebooks.result) ||
+       (inputs.execution-mode == 'on-demand' && needs.process-notebooks.result == 'failure')) &&
       (needs.setup-matrix.outputs.docs-only == 'true' || 
        inputs.execution-mode == 'merge' ||
        inputs.trigger-event == 'html' ||
@@ -1495,7 +1499,6 @@ jobs:
           
       - name: Fetch executed notebooks from gh-storage
         id: fetch-docs
-        if: always() && inputs.enable-html-build == true
         run: |
           echo "📦 Fetching executed notebooks from gh-storage branch"
           git fetch origin gh-storage
@@ -1925,8 +1928,9 @@ jobs:
           
           # Use v1.x command syntax (we pinned to v1.x in installation)
           echo "Command: jupyter-book build ."
-          jupyter-book build . 2>&1 | tee build.log
-          BUILD_EXIT_CODE=$?
+          set -o pipefail
+          BUILD_EXIT_CODE=0
+          jupyter-book build . 2>&1 | tee build.log || BUILD_EXIT_CODE=$?
           
           echo ""
           echo "📊 Build results:"
@@ -1943,6 +1947,7 @@ jobs:
             echo "⚠️ Build failed with exit code $BUILD_EXIT_CODE"
             echo "Last 80 lines of build.log:"
             tail -n 80 build.log || true
+            exit "$BUILD_EXIT_CODE"
           fi
           
           echo "✅ JupyterBook documentation build completed"
@@ -1961,8 +1966,59 @@ jobs:
             echo "⚠️ Post-processing script not found: ${{ inputs.post-processing-script }}"
           fi
 
+      - name: Verify table of contents before publishing
+        if: |
+          (inputs.execution-mode == 'merge' || inputs.trigger-event == 'html' || inputs.trigger-event == 'all') &&
+          contains(fromJSON('["success", "skipped"]'), needs.process-notebooks.result)
+        run: |
+          eval "$(micromamba shell hook --shell bash)"
+          micromamba activate docs-env
+          python - <<'PYTHON'
+          from pathlib import Path
+
+          import yaml
+
+          toc = yaml.safe_load(Path("_toc.yml").read_text(encoding="utf-8"))
+          if not isinstance(toc, dict) or not isinstance(toc.get("root"), str):
+              raise SystemExit("::error::_toc.yml must declare a root document")
+
+          def explicit_documents(node):
+              if isinstance(node, dict):
+                  for key, value in node.items():
+                      if key in ("root", "file") and isinstance(value, str):
+                          yield value
+                      elif isinstance(value, (dict, list)):
+                          yield from explicit_documents(value)
+              elif isinstance(node, list):
+                  for child in node:
+                      yield from explicit_documents(child)
+
+          extensions = (".ipynb", ".md", ".rst", ".html")
+          output = Path("_build/html")
+          failures = []
+          for entry in sorted(set(explicit_documents(toc))):
+              source = Path(entry)
+              explicit = source.suffix in extensions
+              candidates = [source] if explicit else [
+                  Path(f"{entry}{extension}") for extension in extensions
+              ]
+              if not any(candidate.is_file() and candidate.stat().st_size for candidate in candidates):
+                  failures.append(f"Missing or empty TOC source: {entry}")
+              stem = source.with_suffix("") if explicit else source
+              html = output / f"{stem}.html"
+              if not html.is_file() or not html.stat().st_size:
+                  failures.append(f"Missing or empty TOC output: {html}")
+
+          if failures:
+              for failure in failures:
+                  print(f"::error::{failure}")
+              raise SystemExit(1)
+          PYTHON
+
       - name: Deploy to GitHub Pages
-        if: inputs.execution-mode == 'merge' || inputs.trigger-event == 'html' || inputs.trigger-event == 'all'
+        if: |
+          (inputs.execution-mode == 'merge' || inputs.trigger-event == 'html' || inputs.trigger-event == 'all') &&
+          contains(fromJSON('["success", "skipped"]'), needs.process-notebooks.result)
         uses: peaceiris/actions-gh-pages@v4
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
