@@ -133,7 +133,45 @@ parts:
             "EOF",
         ])
         self.assertIs(jobs["run_html_a11y_scanner"]["with"]["skip_copilot_assignment"], True)
-        self.assertIs(jobs["run_html_a11y_scanner"]["with"]["dry_run"], False)
+        self.assertIs(jobs["run_html_a11y_scanner"]["with"]["dry_run"], True)
+
+    def test_tracker_creates_once_and_updates_the_same_issue(self):
+        jobs = {step.get("name"): step for step in JOBS["a11y-html-check"]["steps"]}
+        runner = jobs["Update one HTML accessibility tracking issue"]["run"]
+        report = self.write("results.json", json.dumps([
+            {"issue": {"state": "open"}, "findings": [
+                {"url": "https://example.test/page.html", "ruleId": "image-alt"}]},
+            {"issue": {"state": "closed"}, "findings": [
+                {"url": "https://example.test/page.html", "ruleId": "color-contrast"}]},
+        ]))
+        existing = self.write("existing.json", "[[]]")
+        writes = self.write("writes.txt", "")
+        self.stub("gh", """if [[ "$*" == *"--paginate"* ]]; then
+    cat "$TRACKERS"
+else
+    printf '%s\n' "$*" >> "$WRITES"
+    printf '{"number":17}\n'
+fi
+""")
+        env = {**self.env, "SCANNER_RESULTS": str(report), "TRACKERS": str(existing),
+               "WRITES": str(writes), "GITHUB_REPOSITORY": "example/book",
+               "GITHUB_SERVER_URL": "https://github.com", "GITHUB_RUN_ID": "42",
+               "GITHUB_OUTPUT": str(self.write("tracker-output", "")),
+               "SCANNED_URLS": "https://example.test/page.html"}
+        def run_tracker():
+            result = subprocess.run(["bash", "-e", "-c", runner], env=env,
+                                    cwd=self.root, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        run_tracker()
+        self.assertIn("--method POST repos/example/book/issues", writes.read_text())
+        self.assertIn("image-alt", writes.read_text())
+        self.assertNotIn("color-contrast", writes.read_text())
+        writes.write_text("")
+        existing.write_text(json.dumps([[{"number": 17, "title": "HTML accessibility scan tracker",
+            "body": "<!-- notebook-ci:html-accessibility-tracker:v1 -->"}]]))
+        run_tracker()
+        self.assertIn("--method PATCH repos/example/book/issues/17", writes.read_text())
+        self.assertNotIn("--method POST", writes.read_text())
 
 
 if __name__ == "__main__":
