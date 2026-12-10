@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import yaml
 
@@ -165,13 +166,96 @@ fi
         run_tracker()
         self.assertIn("--method POST repos/example/book/issues", writes.read_text())
         self.assertIn("image-alt", writes.read_text())
-        self.assertNotIn("color-contrast", writes.read_text())
+        self.assertIn("color-contrast", writes.read_text())
         writes.write_text("")
         existing.write_text(json.dumps([[{"number": 17, "title": "HTML accessibility scan tracker",
             "body": "<!-- notebook-ci:html-accessibility-tracker:v1 -->"}]]))
         run_tracker()
         self.assertIn("--method PATCH repos/example/book/issues/17", writes.read_text())
         self.assertNotIn("--method POST", writes.read_text())
+
+
+BASE = "repos/example/book"
+ISSUE = BASE+"/issues/17"
+with patch.dict(os.environ, GITHUB_REPOSITORY="example/book", TRACKER_NUMBER="17",
+                FINDINGS_BATCH="b"*64):
+    from types import ModuleType
+    assign = ModuleType("assign")
+    step = next(s for s in JOBS["a11y-html-check"]["steps"]
+                if s.get("name") == "Assign one consolidated accessibility tracker to Copilot")
+    code = step["run"].split("\n", 1)[1].rsplit("\nPYTHON", 1)[0]
+    exec(compile(code, "<copilot-assign-step>", "exec"), assign.__dict__)
+
+
+class Guard(unittest.TestCase):
+    def setUp(self):
+        self.issue = dict(state="open", body=assign.marker, assignees=[])
+        self.prs = []
+        self.calls = []
+        self.network_failure = False
+        self.addCleanup(patch.stopall)
+        patch.dict(os.environ, GH_TOKEN="stub", GITHUB_SERVER_URL="https://github.com").start()
+        patch.object(assign, "api", self.api).start()
+
+    def api(self, path, *, method="GET", data=None, paginate=False):
+        self.calls.append((method, path))
+        if path == ISSUE and method == "GET":
+            return self.issue
+        if path == ISSUE and method == "PATCH":
+            self.issue.update(data)
+            return self.issue
+        if path.startswith(BASE + "/pulls?") and paginate:
+            return [self.prs]
+        if path == BASE:
+            return {"default_branch": "main"}
+        if path == ISSUE + "/assignees":
+            self.assertIn(assign.assignment_marker, self.issue["body"])
+            self.assertEqual(data["assignees"], [assign.agent])
+            self.assertEqual(data["agent_assignment"]["target_repo"], "example/book")
+            if self.network_failure:
+                raise TimeoutError()
+            self.issue["assignees"] = [{"login": "Copilot", "id": 198982749, "type": "Bot"}]
+            return self.issue
+        self.fail(f"Unexpected API operation: {method} {path}")
+
+    def posts(self):
+        return self.calls.count(("POST", ISSUE+"/assignees"))
+
+    def test_two_runs_issue_one_assignment(self):
+        assign.main()
+        assign.main()
+        self.assertEqual(self.posts(), 1)
+
+    def test_unconfirmed_assignment_is_not_retried(self):
+        self.network_failure = True
+        with self.assertRaises(TimeoutError):
+            assign.main()
+        self.network_failure = False
+        assign.main()
+        self.assertEqual(self.posts(), 1)
+
+    def test_linking_delay_has_no_effect(self):
+        self.issue["body"] += "\n"+assign.assignment_marker+"b"*64+" -->"
+        assign.main()
+        self.assertEqual(self.posts(), 0)
+
+    def test_a_human_with_a_similar_name_is_not_the_agent(self):
+        self.assertFalse(assign.is_copilot({"login": "Copilot", "type": "User"}))
+
+    def test_open_copilot_pr_blocks_assignment(self):
+        self.prs.append({"user": {"login": "Copilot", "id": 198982749, "type": "Bot"}, "head": {"ref": "copilot/fix"}})
+        assign.main()
+        self.assertEqual(self.posts(), 0)
+
+    def test_closed_tracker_is_not_assigned(self):
+        self.issue["state"] = "closed"
+        assign.main()
+        self.assertEqual(self.posts(), 0)
+
+    def test_missing_secret_makes_no_calls(self):
+        with patch.dict(os.environ, GH_TOKEN=""), self.assertRaises(SystemExit):
+            assign.main()
+        self.assertEqual(self.calls, [])
 
 
 if __name__ == "__main__":
