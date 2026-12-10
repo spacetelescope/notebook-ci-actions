@@ -111,6 +111,30 @@ parts:
                 notebook = {"cells": [], "metadata": {"deprecated": value}}
                 self.assertEqual(self.check_deprecation(notebook), "deprecated=true\n")
 
+    def test_accessibility_scan_excludes_assets_and_never_assigns_copilot(self):
+        jobs = {step.get("id"): step for step in JOBS["a11y-html-check"]["steps"]}
+        items = ("README.html", "notebooks/demo.html", "index.html",
+                 "_static/webpack-macros.html", "_downloads/chart.html", "notes.md")
+        for item in items:
+            self.write(item, "fixture")
+        self.write("index.html", '<meta http-equiv="refresh" content="0; url=README.html">')
+        output = self.write("github-output", "")
+        env = {**self.env, "CHANGED_FILES": " ".join((*items, "deleted.html", items[0])),
+               "PAGES_REPOSITORY": "roman_notebooks", "GITHUB_OUTPUT": str(output)}
+        result = subprocess.run(
+            ["bash", "-e", "-c", jobs["make-html-list"]["run"]], env=env, cwd=self.root,
+            text=True, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(output.read_text().splitlines(), [
+            "html_files<<EOF",
+            "https://spacetelescope.github.io/roman_notebooks/README.html",
+            "https://spacetelescope.github.io/roman_notebooks/notebooks/demo.html",
+            "EOF",
+        ])
+        self.assertIs(jobs["run_html_a11y_scanner"]["with"]["skip_copilot_assignment"], True)
+        self.assertIs(jobs["run_html_a11y_scanner"]["with"]["dry_run"], False)
+
 
 if __name__ == "__main__":
     unittest.main()
