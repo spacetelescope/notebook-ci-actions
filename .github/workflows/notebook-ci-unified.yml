@@ -2560,14 +2560,16 @@ jobs:
       needs.build-documentation.result == 'success' && 
       inputs.enable-a11y-html-check == true
     needs: build-documentation
+    concurrency:
+      group: html-accessibility-tracker-${{ github.repository }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     outputs:
-      diff: ${{ steps.issue-count-postscan.outputs.diff }}
-      pre_count: ${{steps.issue-count-prescan.outputs.count }}
+      findings: ${{ steps.accessibility-tracker.outputs.findings }}
+      tracker_number: ${{ steps.accessibility-tracker.outputs.tracker_number }}
       scan_result: ${{ steps.run_html_a11y_scanner.outcome }}
     env:
       GH_TOKEN: ${{ secrets.A11Y_TOKEN }}
-      TARGET_LABEL: "axe-scanning-issue"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -2617,19 +2619,6 @@ jobs:
           CACHE_KEY=$(printf 'cached_results-%s.json' "${{ github.ref_name }}" | tr -cs 'A-Za-z0-9/._-' '-')
           echo "Generated cache key: $CACHE_KEY"
           echo "cache_key=$CACHE_KEY" >> $GITHUB_OUTPUT
-      - name: Count open issues (pre-scan)
-        id: issue-count-prescan
-        run: |
-          # Fetch open issues with the label and get the count using jq length
-          COUNT=$(gh api --paginate --slurp "repos/${{ github.repository }}/issues?state=open&labels=$TARGET_LABEL&per_page=100" | jq '[.[][] | select(has("pull_request") | not)] | length')
-          if [ "$COUNT" -eq 1 ]; then
-            PLURAL=""
-          else
-            PLURAL="s"
-          fi
-          echo "Found $COUNT open issue$PLURAL with the label '$TARGET_LABEL'."
-          # Save the count to output so other steps can use it
-          echo "count=$COUNT" >> $GITHUB_OUTPUT
       - name: Run HTML accessibility scanner
         id: run_html_a11y_scanner
         uses: github/accessibility-scanner@v3.4.1
@@ -2639,29 +2628,87 @@ jobs:
           repository: ${{ github.repository }}
           token: ${{ secrets.A11Y_TOKEN }}
           cache_key: ${{ steps.generate_cache_key.outputs.cache_key }}
-          dry_run: false
-          # Report findings without handing each one to a coding agent.
+          # The scanner writes its full results JSON in dry-run mode, without
+          # creating/updating individual issues or assigning fixes to Copilot.
+          dry_run: true
           skip_copilot_assignment: true
-      - name: Count open issues (post-scan) and compute difference from pre-scan value
-        id: issue-count-postscan
+      - name: Upload HTML accessibility report
+        if: steps.run_html_a11y_scanner.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: html-accessibility-results-attempt-${{ github.run_attempt }}
+          path: ${{ steps.run_html_a11y_scanner.outputs.results_file }}
+          if-no-files-found: error
+      - name: Update one HTML accessibility tracking issue
+        id: accessibility-tracker
+        if: steps.run_html_a11y_scanner.outcome == 'success'
+        env:
+          SCANNER_RESULTS: ${{ steps.run_html_a11y_scanner.outputs.results_file }}
+          SCANNED_URLS: ${{ steps.make-html-list.outputs.html_files }}
         run: |
-          # Fetch open issues with the label and get the count using jq length
-          COUNT=$(gh api --paginate --slurp "repos/${{ github.repository }}/issues?state=open&labels=$TARGET_LABEL&per_page=100" | jq '[.[][] | select(has("pull_request") | not)] | length')
-          if [ "$COUNT" -eq 1 ]; then
-            PLURAL=""
-          else
-            PLURAL="s"
-          fi
-          echo "Found $COUNT open issue$PLURAL with the label '$TARGET_LABEL'."
-          # Compute postscan - prescan difference
-          DIFF=$(( $COUNT-${{ steps.issue-count-prescan.outputs.count }} ))
-          if [ $DIFF -eq 0 ]; then
-            trend="None"
-          else
-            trend="+$DIFF"
-          fi
-          echo "Change: $trend"
-          echo "diff=$DIFF" >> $GITHUB_OUTPUT  
+          python3 - <<'PYTHON'
+          import json
+          import os
+          import re
+          import subprocess
+          from collections import Counter
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          title = "HTML accessibility scan tracker"
+          marker = "<!-- notebook-ci:html-accessibility-tracker:v1 -->"
+          run = f'{os.environ["GITHUB_SERVER_URL"]}/{repo}/actions/runs/{os.environ["GITHUB_RUN_ID"]}'
+          urls = set(os.environ["SCANNED_URLS"].splitlines())
+          results = json.loads(Path(os.environ["SCANNER_RESULTS"]).read_text(encoding="utf-8"))
+          if not isinstance(results, list):
+              raise SystemExit("Unexpected accessibility report format")
+          rules = Counter()
+          for group in results:
+              if not isinstance(group, dict) or not isinstance(group.get("findings"), list):
+                  raise SystemExit("Unexpected accessibility findings format")
+              if (group.get("issue") or {}).get("state") == "closed":
+                  continue
+              for finding in group["findings"]:
+                  if finding.get("url") in urls:
+                      code = finding.get("ruleId")
+                      code = code if isinstance(code, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", code) else "other"
+                      rules[code] += 1
+
+          def gh(*arguments):
+              return subprocess.check_output(["gh", *arguments], text=True)
+
+          listed = json.loads(gh("api", "--paginate", "--slurp",
+                                 f"repos/{repo}/issues?state=all&per_page=100"))
+          trackers = [issue for page in listed for issue in page
+                      if "pull_request" not in issue and issue.get("title") == title
+                      and marker in (issue.get("body") or "")]
+          if len(trackers) > 1:
+              raise SystemExit("Multiple accessibility trackers found. No issue was changed.")
+
+          body = "\n".join([
+              marker, "", f"Latest [HTML accessibility scan]({run}): **{sum(rules.values())}** findings",
+              f"across {len(urls)} selected URLs. See the run artifact for full details.", "",
+              "This is a changed-page scan, not a full-site audit. A scan error on an individual",
+              "page can leave it untested. No pull request was opened or assigned.", "",
+              *[f"- `{rule}`: {count}" for rule, count in sorted(rules.items())],
+          ])
+          number = None
+          if trackers:
+              number = trackers[0]["number"]
+              gh("api", "--method", "PATCH", f"repos/{repo}/issues/{number}", "-f", f"body={body}")
+              print(f"Updated the existing accessibility tracker #{number}.")
+          elif rules:
+              issue = json.loads(gh("api", "--method", "POST", f"repos/{repo}/issues",
+                                    "-f", f"title={title}", "-f", f"body={body}"))
+              number = issue["number"]
+              print(f"Created accessibility tracker #{number}.")
+          else:
+              print("No findings and no tracker to update.")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              print(f"findings={sum(rules.values())}", file=output)
+              if number is not None:
+                  print(f"tracker_number={int(number)}", file=output)
+          PYTHON
 
   a11y-nb-check:
     name: "Jupyter Notebook Accessibility Check: ${{ matrix.notebook }}"
@@ -2998,42 +3045,22 @@ jobs:
           fi
           echo "" >> $GITHUB_STEP_SUMMARY
           
-          SCAN_RESULT=${{ needs.a11y-html-check.outputs.scan_result }}
-          PRE_COUNT=${{ needs.a11y-html-check.outputs.pre_count }}
-          if [ "${{ inputs.enable-a11y-html-check }}" = "true" ]; then 
-            echo "" >> $GITHUB_STEP_SUMMARY
-            echo "**🔦 HTML Accessibility Check**" >> $GITHUB_STEP_SUMMARY
-            URL="https://github.com/spacetelescope/${{ github.event.repository.name }}/issues?q=is%3Aissue%20state%3Aopen%20label%3Aaxe-scanning-issue"
-            if [ $PRE_COUNT -ne 0 ]; then
-              if [ "$PRE_COUNT" -eq 1 ]; then
-                PLURAL=""
-                PLURAL2="is"
-              else
-                PLURAL="s"
-                PLURAL="are"
+          if [ "${{ inputs.enable-a11y-html-check }}" = "true" ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "**HTML Accessibility Check**" >> "$GITHUB_STEP_SUMMARY"
+            if [ "${{ needs.a11y-html-check.result }}" = "failure" ]; then
+              echo "- Scan or tracker error. See the accessibility job log." >> "$GITHUB_STEP_SUMMARY"
+            elif [ "${{ needs.a11y-html-check.outputs.scan_result }}" = "success" ]; then
+              echo "- Reported findings on selected pages: ${{ needs.a11y-html-check.outputs.findings }}. See the run artifact for details." >> "$GITHUB_STEP_SUMMARY"
+              if [ -n "${{ needs.a11y-html-check.outputs.tracker_number }}" ]; then
+                echo "- [Accessibility tracker](${{ github.server_url }}/${{ github.repository }}/issues/${{ needs.a11y-html-check.outputs.tracker_number }})" >> "$GITHUB_STEP_SUMMARY"
               fi
-              echo "- **Info**: ℹ️ There $PLURAL2 $PRE_COUNT existing open html accessibility-related issue$PLURAL. [Click here]($URL) for details." >> $GITHUB_STEP_SUMMARY
-            fi
-            if [ "$SCAN_RESULT" = "success" ]; then
-              DIFF=${{ needs.a11y-html-check.outputs.diff}}
-              if [ "$DIFF" -eq 0 ]; then
-                echo "- **Status**: ✅ SUCCESS - No new accessibility problems found." >> $GITHUB_STEP_SUMMARY
-              else
-                if [ "$DIFF" -eq 1 ]; then
-                  PLURAL=""
-                else
-                  PLURAL="s"
-                fi
-                echo "- **Status**: ⚠️ FAILURE - New accessibility problem$PLURAL found. $DIFF new issue$PLURAL tagged with ['axe-scanning-issue']($URL) have been automatically created." >> $GITHUB_STEP_SUMMARY
-              fi
-            elif [ "$SCAN_RESULT" = "skipped" ]; then
-              echo "- **Info**: ℹ️ SCAN SKIPPED - There were no new and/or updated HTML files to scan." >> $GITHUB_STEP_SUMMARY
             else
-              echo "- **Status**: 🚨 SCAN ERROR - The accessibility scanner encountered a problem." >> $GITHUB_STEP_SUMMARY
+              echo "- Scan skipped." >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
-          echo "" >> $GITHUB_STEP_SUMMARY
-          
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+
           # Add error reporting section if there were failures
           if [ "${{ needs.setup-matrix.result }}" = "failure" ] || [ "${{ needs.process-notebooks.result }}" = "failure" ] || [ "${{ needs.build-documentation.result }}" = "failure" ]; then
             echo "" >> $GITHUB_STEP_SUMMARY
