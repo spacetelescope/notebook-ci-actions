@@ -139,6 +139,11 @@ on:
         required: false
         type: boolean
         default: true
+      pr-link-verify-transport:
+        description: 'Opt in to structured PR link results and strict curl retry for Roman Docs/Pan-STARRS transport errors'
+        required: false
+        type: boolean
+        default: false
       enable-a11y-html-check:
         description: 'Perform HTML accessibility checks on new or changed HTML files'
         required: false
@@ -2460,7 +2465,7 @@ jobs:
           fi
 
       - name: Check links in changed content
-        if: steps.collect.outputs.any == 'true'
+        if: steps.collect.outputs.any == 'true' && !inputs.pr-link-verify-transport
         uses: lycheeverse/lychee-action@v2
         with:
           args: >-
@@ -2479,6 +2484,53 @@ jobs:
           token: ${{ github.token }}
           fail: true
           jobSummary: true
+
+      - name: Check out this workflow's PR link policy
+        if: steps.collect.outputs.any == 'true' && inputs.pr-link-verify-transport
+        uses: actions/checkout@v7
+        with:
+          # This job runs in the caller's repository. Retrieve the helper from
+          # the exact called workflow revision, not caller code or a moving tag.
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .notebook-ci-actions-policy
+          persist-credentials: false
+
+      - name: Check links and save structured results
+        id: link-result
+        if: steps.collect.outputs.any == 'true' && inputs.pr-link-verify-transport
+        uses: lycheeverse/lychee-action@v2
+        with:
+          args: >-
+            --no-progress
+            --scheme http
+            --scheme https
+            --method get
+            --user-agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/151 Safari/537.36"
+            --header "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            --max-concurrency 16
+            --host-concurrency 2
+            --host-request-interval 500ms
+            --max-retries 3
+            --accept "100..=103,200..=299,403,405"
+            .link-check/**/*.md
+          token: ${{ github.token }}
+          # Pin the version whose JSON schema the result policy understands.
+          lycheeVersion: v0.24.2
+          format: json
+          checkbox: false
+          fail: false
+          failIfEmpty: false
+          jobSummary: false
+          output: lychee/pr-link-results.json
+
+      - name: Verify transport errors and report link results
+        if: steps.collect.outputs.any == 'true' && inputs.pr-link-verify-transport
+        env:
+          LYCHEE_EXIT: ${{ steps.link-result.outputs.exit_code }}
+        run: |
+          python .notebook-ci-actions-policy/scripts/pr_link_results.py \
+            lychee/pr-link-results.json "$LYCHEE_EXIT" "$GITHUB_STEP_SUMMARY"
 
   # Weekly broken-link check of the published site (runs on the scheduled run, or
   # on-demand via trigger-event 'links'). Checks the already-deployed gh-pages
