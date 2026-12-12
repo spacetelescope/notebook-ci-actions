@@ -1296,6 +1296,7 @@ jobs:
             fi
             rm -rf -- "$scratch"
           }
+          # Remove only this job's disposable worktree, even if storage fails.
           trap cleanup EXIT
 
           # Only publish the notebook and its explicitly declared, tracked sibling images.
@@ -1346,6 +1347,8 @@ jobs:
           # parallel notebook jobs cannot overwrite each other's results.
           for attempt in {1..5}; do
             if [ "$attempt" -gt 1 ]; then
+              # The first attempt is immediate. Later attempts wait longer,
+              # with 0–2 seconds of jitter so matrix jobs don't retry in lockstep.
               sleep "$((attempt * 2 + RANDOM % 3))"
             fi
             if git ls-remote --exit-code origin "$storage_ref" >/dev/null; then
@@ -1359,11 +1362,14 @@ jobs:
               if [ "$result" -ne 2 ]; then
                 continue
               fi
+              # An empty initial commit keeps source files out of a new storage branch.
               base=$(git commit-tree "$(git mktree </dev/null)" -m "Initialize notebook storage [skip ci]")
             fi
+            # Use the fetched commit directly without moving the notebook's checkout.
             git worktree add --detach "$worktree" "$base"
             for path in "${files[@]}"; do
               destination="$worktree/$path"
+              # Also check the destination: the storage branch may already contain a symlink.
               if [ "$(realpath -m -- "$destination")" != "$destination" ]; then
                 echo "Refusing to copy through a symlink: $path" >&2
                 exit 1
@@ -1377,6 +1383,8 @@ jobs:
               exit 0
             fi
             git -C "$worktree" commit -m "Update executed notebook $NOTEBOOK_PATH [skip ci]"
+            # A normal push preserves other jobs' commits. If the branch moves,
+            # recreate this worktree from the new tip on the next attempt.
             if git -C "$worktree" push origin "HEAD:$storage_ref"; then
               echo "Stored $NOTEBOOK_PATH and its declared images"
               exit 0
