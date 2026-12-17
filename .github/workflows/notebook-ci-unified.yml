@@ -1940,6 +1940,95 @@ jobs:
             echo "⚠️ Post-processing script not found: ${{ inputs.post-processing-script }}"
           fi
 
+      - name: Restore local notebook images before publishing
+        if: inputs.execution-mode == 'merge' || inputs.trigger-event == 'html' || inputs.trigger-event == 'all'
+        run: |
+          python3 - <<'PYTHON'
+          from html import escape, unescape
+          from html.parser import HTMLParser
+          from pathlib import Path
+          import posixpath
+          import re
+          import subprocess
+          from urllib.parse import quote, unquote, urlsplit
+
+          # Jupyter Book can leave raw HTML img paths unchanged. The build
+          # runs on gh-storage, which may lack the original companion files.
+          root = Path("_build/html").resolve()
+          images = {}
+          tree = subprocess.check_output(["git", "ls-tree", "-rz", "origin/main", "--", "notebooks"])
+          for entry in tree.split(b"\0"):
+              if entry.startswith(b"100"):  # regular files only, never symlinks
+                  info, path = entry.split(b"\t", 1)
+                  images[path.decode(errors="surrogateescape")] = info.split()[2].decode()
+
+          class LocalImages(HTMLParser):
+              def __init__(self, page):
+                  super().__init__()
+                  self.page = page.relative_to(root)
+                  self.edits = []
+
+              def handle_starttag(self, tag, attrs):
+                  attr = {"img": "src", "a": "href"}.get(tag)
+                  if not attr:
+                      return
+                  value = dict(attrs).get(attr) or ""
+                  try:
+                      src = urlsplit(value)
+                  except ValueError:
+                      return
+                  if src.scheme or src.netloc or not src.path or src.path.startswith("/"):
+                      return
+                  folder = self.page.parent.as_posix()
+                  decoded = unquote(src.path)
+                  path = posixpath.normpath(posixpath.join(folder, decoded))
+                  target = root / path
+                  if not path.startswith("notebooks/") or target.resolve() != target or target.is_file():
+                      return
+                  if target.suffix.lower() not in {".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif"}:
+                      return
+                  # Some builds prefix both the image and its enclosing link
+                  # with the page directory. Prefer a real page-relative file.
+                  if path not in images and decoded.startswith(folder + "/") and decoded in images:
+                      path = decoded
+                      target = root / path
+                      if target.resolve() != target:
+                          return
+                      raw = self.get_starttag_text()
+                      match = re.search(rf"""\s{attr}\s*=\s*(["'])(.*?)\1""", raw, re.I | re.S)
+                      if not match or unescape(match[2]) != value:
+                          return
+                      relative = quote(posixpath.relpath(path, folder))
+                      replacement = escape(src._replace(path=relative).geturl(), quote=True)
+                      line, column = self.getpos()
+                      self.edits.append((line, column + match.start(2), len(match[2]), replacement))
+                      if target.is_file():
+                          return
+                  elif tag == "a":
+                      return
+                  if path not in images:
+                      print(f"::warning::{self.page} references missing image {path!r}")
+                      return
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  with target.open("xb") as output:
+                      subprocess.run(["git", "cat-file", "blob", images[path]], stdout=output, check=True)
+                  print(f"Restored {path!r} from origin/main")
+
+          for page in (root / "notebooks").rglob("*.html"):
+              parser = LocalImages(page)
+              html = page.read_text(encoding="utf-8")
+              parser.feed(html)
+              parser.close()
+              if parser.edits:
+                  # Edit only the affected attributes, preserving embedded widget JSON.
+                  offsets = [0] + [m.end() for m in re.finditer("\n", html)]
+                  for line, column, length, replacement in reversed(parser.edits):
+                      start = offsets[line - 1] + column
+                      html = html[:start] + replacement + html[start + length:]
+                  page.write_text(html, encoding="utf-8")
+                  print(f"Repaired {len(parser.edits)} image URLs in {parser.page}")
+          PYTHON
+
       - name: Verify table of contents before publishing
         if: |
           (inputs.execution-mode == 'merge' || inputs.trigger-event == 'html' || inputs.trigger-event == 'all') &&
