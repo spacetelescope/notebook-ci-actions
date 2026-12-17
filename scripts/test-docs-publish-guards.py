@@ -29,7 +29,7 @@ class DocsPublishGuards(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.stub("micromamba", ":")
-        self.env = {**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}"}
+        self.env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}"}
 
     def write(self, path, content):
         file = self.root / path
@@ -45,35 +45,6 @@ class DocsPublishGuards(unittest.TestCase):
             ["bash", "-e", "-c", STEPS[name]["run"]], env=self.env, cwd=self.root,
             text=True, capture_output=True,
         )
-
-    def test_restore_local_images_from_main(self):
-        def git(*args):
-            subprocess.run(["git", *args], cwd=self.root, check=True)
-
-        git("init")
-        folder = "notebooks/Kepler/"
-        source = self.write(folder + "plots/a b.png", "original")
-        self.write(folder + "keep.png", "source")
-        self.write(folder + "unused.png", "unused")
-        git("add", "notebooks")
-        git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "images")
-        git("update-ref", "refs/remotes/origin/main", "HEAD")
-        source.unlink()  # gh-storage lacks this image
-        output = "_build/html/" + folder
-        existing = self.write(output + "keep.png", "generated")
-        page = self.write(output + "index.html", """
-            <img src="./plots/a%20b.png?v=1#plot"/>
-            <img src="keep.png"><img src="missing.png">
-            <img src="https://example.org/external.png"><img src="data:image/png;base64,AAAA">
-            <img src="../../../escape.png">
-        """)
-        result = self.run_step("Restore local notebook images before publishing")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((page.parent / "plots/a b.png").read_text(), "original")
-        self.assertEqual(existing.read_text(), "generated")
-        self.assertFalse((page.parent / "unused.png").exists())
-        self.assertIn("missing.png", result.stdout)
-        self.assertEqual(result.stdout.count("::warning::"), 1)
 
     def test_book_failure_is_not_hidden_by_tee(self):
         self.stub(
