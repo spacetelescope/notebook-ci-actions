@@ -2549,6 +2549,7 @@ jobs:
           fi
 
       - name: Check links in changed content
+        id: lychee
         if: steps.collect.outputs.any == 'true'
         uses: lycheeverse/lychee-action@v2
         with:
@@ -2566,8 +2567,52 @@ jobs:
             --accept "100..=103,200..=299,403,405"
             .link-check/**/*.md
           token: ${{ github.token }}
-          fail: true
+          fail: false
+          output: lychee/out.md
           jobSummary: true
+
+      - &enforce-link-results
+        name: Enforce link check results
+        if: steps.lychee.outcome == 'success' && steps.lychee.outputs.exit_code != '0'
+        env:
+          LYCHEE_EXIT: ${{ steps.lychee.outputs.exit_code }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          if os.environ["LYCHEE_EXIT"] != "2":
+              raise SystemExit("Lychee did not complete normally. Check the preceding step.")
+
+          # Temporary until Roman Docs accepts GitHub-hosted runner requests.
+          # Reproduction: https://github.com/mgough-970/roman_notebooks/actions/runs/50133701833
+          affected = {
+              "https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products#WFIDataLevelsandProducts-Table-L3-SOC-Sci-Arrays",
+              "https://roman-docs.stsci.edu/",
+              "https://roman-docs.stsci.edu/data-handbook/roman-wfi-data-pipelines",
+              "https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products",
+              "https://roman-docs.stsci.edu/data-handbook/wfi-data-levels-and-products/skymap-tessellation",
+              "https://roman-docs.stsci.edu/roman-instruments/the-wide-field-instrument/observing-with-the-wfi/wfi-optical-elements",
+          }
+          report = Path("lychee/out.md").read_text(encoding="utf-8")
+          warnings = 0
+          for url in re.findall(
+              r"^\* \[ERROR\] <([^>\n]+)> (?:\(at \d+:\d+\) )?\| Connection closed before response completed$",
+              report, re.MULTILINE,
+          ):
+              if url in affected:
+                  print(f"::warning::Roman Docs closed the hosted runner connection. Temporarily non-blocking, URL unverified: {url}")
+                  warnings += 1
+
+          # Fail closed on mixed results, timeouts or a changed report format.
+          def counts(label):
+              return re.findall(rf"^\|[^|]* {label} +\| *(\d+) *\|$", report, re.MULTILINE)
+
+          if not warnings or counts("Errors") != [str(warnings)] or counts("Timeouts") != ["0"]:
+              raise SystemExit(f"Blocking link check failures remain. Downgraded {warnings} Roman Docs connection errors.")
+          print(f"All {warnings} link failures matched the temporary Roman Docs exception.")
+          PY
 
   # Weekly broken-link check of the published site (runs on the scheduled run, or
   # on-demand via trigger-event 'links'). Checks the already-deployed gh-pages
@@ -2601,12 +2646,16 @@ jobs:
           path: site
 
       - name: Check links in the published site
+        id: lychee
         if: steps.ghp.outputs.exists == 'true'
         uses: lycheeverse/lychee-action@v2
         with:
           args: "--no-progress site/**/*.html"
-          fail: true
+          fail: false
+          output: lychee/out.md
           jobSummary: true
+
+      - *enforce-link-results
 
   a11y-html-check:
     if: |
