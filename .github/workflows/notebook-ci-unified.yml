@@ -1940,6 +1940,57 @@ jobs:
             echo "⚠️ Post-processing script not found: ${{ inputs.post-processing-script }}"
           fi
 
+      - name: Restore local notebook images before publishing
+        if: inputs.execution-mode == 'merge' || inputs.trigger-event == 'html' || inputs.trigger-event == 'all'
+        run: |
+          python3 - <<'PYTHON'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          import posixpath
+          import subprocess
+          from urllib.parse import unquote, urlsplit
+
+          # Jupyter Book can leave raw HTML img paths unchanged. The build
+          # runs on gh-storage, which may lack the original companion files.
+          root = Path("_build/html").resolve()
+          images = {}
+          tree = subprocess.check_output(["git", "ls-tree", "-rz", "origin/main", "--", "notebooks"])
+          for entry in tree.split(b"\0"):
+              if entry.startswith(b"100"):  # regular files only, never symlinks
+                  info, path = entry.split(b"\t", 1)
+                  images[path.decode(errors="surrogateescape")] = info.split()[2].decode()
+
+          class LocalImages(HTMLParser):
+              def __init__(self, page):
+                  super().__init__()
+                  self.page = page.relative_to(root)
+
+              def handle_starttag(self, tag, attrs):
+                  if tag != "img":
+                      return
+                  src = urlsplit(dict(attrs).get("src") or "")
+                  if src.scheme or src.netloc or not src.path or src.path.startswith("/"):
+                      return
+                  path = posixpath.normpath(posixpath.join(self.page.parent.as_posix(), unquote(src.path)))
+                  target = root / path
+                  if not path.startswith("notebooks/") or target.resolve() != target or target.is_file():
+                      return
+                  if target.suffix.lower() not in {".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif"}:
+                      return
+                  if path not in images:
+                      print(f"::warning::{self.page} references missing image {path!r}")
+                      return
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  with target.open("xb") as output:
+                      subprocess.run(["git", "cat-file", "blob", images[path]], stdout=output, check=True)
+                  print(f"Restored {path!r} from origin/main")
+
+          for page in (root / "notebooks").rglob("*.html"):
+              parser = LocalImages(page)
+              parser.feed(page.read_text(encoding="utf-8"))
+              parser.close()
+          PYTHON
+
       - name: Verify table of contents before publishing
         if: |
           (inputs.execution-mode == 'merge' || inputs.trigger-event == 'html' || inputs.trigger-event == 'all') &&
